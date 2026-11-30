@@ -7,7 +7,6 @@ import yfinance as yf
 import gspread
 from google.oauth2.service_account import Credentials
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 SPREADSHEET_ID = "1Mc56hYRsXnFRIISyWmhR1BUhdNt4Shw6Vla6A8g0ct4"
 OUTPUT_HTML_PATH = "docs/index.html"
@@ -56,7 +55,7 @@ def download_clean_history(ticker, start_date):
 
 
 def compute_volume_profile(df, num_bins=24):
-    """Calcola POC, Value Area (70%), fasce LVN (<15% del POC) e bin dettagliati."""
+    """Calcola POC, Value Area (70%), fasce LVN (<15%) e volumi rialzisti/ribassisti per bin."""
     if df.empty or len(df) < 5:
         return None
 
@@ -67,30 +66,50 @@ def compute_volume_profile(df, num_bins=24):
 
     bin_edges = np.linspace(low_min, high_max, num_bins + 1)
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+    bin_height = float(bin_edges[1] - bin_edges[0])
     bin_volumes = np.zeros(num_bins)
+    up_volumes = np.zeros(num_bins)
+    down_volumes = np.zeros(num_bins)
 
+    opens = df["Open"].values
     lows = df["Low"].values
     highs = df["High"].values
     closes = df["Close"].values
     vols = df["Volume"].values
 
-    for l, h, c, v in zip(lows, highs, closes, vols):
+    for o, l, h, c, v in zip(opens, lows, highs, closes, vols):
         if v <= 0:
             continue
+        is_up = c >= o
         if h == l:
             idx = np.clip(np.digitize(c, bin_edges) - 1, 0, num_bins - 1)
             bin_volumes[idx] += v
+            if is_up:
+                up_volumes[idx] += v
+            else:
+                down_volumes[idx] += v
         else:
             overlapping = np.where((bin_edges[1:] >= l) & (bin_edges[:-1] <= h))[0]
             if len(overlapping) > 0:
-                bin_volumes[overlapping] += v / len(overlapping)
+                share = v / len(overlapping)
+                bin_volumes[overlapping] += share
+                if is_up:
+                    up_volumes[overlapping] += share
+                else:
+                    down_volumes[overlapping] += share
 
     total_vol = bin_volumes.sum()
     if total_vol == 0:
-        for l, h, c in zip(lows, highs, closes):
+        for o, l, h, c in zip(opens, lows, highs, closes):
+            is_up = c >= o
             overlapping = np.where((bin_edges[1:] >= l) & (bin_edges[:-1] <= h))[0]
             if len(overlapping) > 0:
-                bin_volumes[overlapping] += 1.0 / len(overlapping)
+                share = 1.0 / len(overlapping)
+                bin_volumes[overlapping] += share
+                if is_up:
+                    up_volumes[overlapping] += share
+                else:
+                    down_volumes[overlapping] += share
         total_vol = bin_volumes.sum()
 
     poc_idx = int(np.argmax(bin_volumes))
@@ -126,8 +145,12 @@ def compute_volume_profile(df, num_bins=24):
         "poc_idx": poc_idx,
         "val": float(bin_edges[left]),
         "vah": float(bin_edges[right + 1]),
+        "bin_edges": bin_edges,
         "bin_centers": bin_centers,
+        "bin_height": bin_height,
         "bin_volumes": bin_volumes,
+        "up_volumes": up_volumes,
+        "down_volumes": down_volumes,
         "lvn_threshold": lvn_threshold,
         "lvn_levels": lvn_levels,
     }
@@ -172,28 +195,95 @@ def get_macro_regime():
     return "CAUTELA (VIX/VIX3M=N/D)", 1.00
 
 
+def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0.26, opacity=0.48):
+    """Disegna le barre orizzontali bicolore (Azzurro=Up, Fucsia=Down) direttamente sopra il grafico."""
+    if not vp_visual or vp_visual["bin_volumes"].max() <= 0:
+        return
+
+    max_vol = float(vp_visual["bin_volumes"].max())
+    total_span = x_end - x_start
+    half_h = vp_visual["bin_height"] * 0.44
+
+    for i in range(len(vp_visual["bin_centers"])):
+        tot_v = vp_visual["bin_volumes"][i]
+        if tot_v <= 0:
+            continue
+        yc = vp_visual["bin_centers"][i]
+        up_v = vp_visual["up_volumes"][i]
+        dn_v = vp_visual["down_volumes"][i]
+
+        up_span = total_span * max_width_ratio * (up_v / max_vol)
+        dn_span = total_span * max_width_ratio * (dn_v / max_vol)
+
+        # Barra acquisti (azzurro/ciano) a partire da x_start
+        if up_v > 0:
+            fig.add_shape(
+                type="rect",
+                xref="x",
+                yref="y",
+                x0=x_start,
+                x1=x_start + up_span,
+                y0=yc - half_h,
+                y1=yc + half_h,
+                fillcolor=f"rgba(6, 182, 212, {opacity})",
+                line=dict(width=0),
+                layer="below",
+            )
+
+        # Barra vendite (fucsia/rosso) adiacente verso destra
+        if dn_v > 0:
+            fig.add_shape(
+                type="rect",
+                xref="x",
+                yref="y",
+                x0=x_start + up_span,
+                x1=x_start + up_span + dn_span,
+                y0=yc - half_h,
+                y1=yc + half_h,
+                fillcolor=f"rgba(236, 72, 153, {opacity})",
+                line=dict(width=0),
+                layer="below",
+            )
+
+
 def build_html_report(charts_data, timestamp_str, macro_label):
     os.makedirs(os.path.dirname(OUTPUT_HTML_PATH), exist_ok=True)
     html_blocks = []
 
     for item in charts_data:
-        df = item["df"].tail(180).copy()
-        vp = item["vp_maestro"]
-        poc_locale = item["poc_locale"]
+        df_full = item["df"]
+        df = df_full.tail(180).copy()  # Finestra visiva ~9 mesi per candele grandi e nitide
         avwap_series = item["avwap"].loc[df.index]
 
-        fig = make_subplots(
-            rows=1,
-            cols=2,
-            shared_yaxes=True,
-            column_widths=[0.78, 0.22],
-            horizontal_spacing=0.02,
-            subplot_titles=(
-                f"{item['ticker']} - {item['nome']} | Score: {item['score']}/6 | Prezzo: {item['close']:.2f}",
-                "Volume Profile (24 bin)",
-            ),
-        )
+        # Calcolo profili visivi ad alta risoluzione (42 bin) sovrapposti sulle candele
+        vp_vis_maestro = compute_volume_profile(df_full, num_bins=42)
+        vp_vis_locale = compute_volume_profile(df_full.tail(75), num_bins=32)
 
+        x_first = df.index[0]
+        x_last = df.index[-1]
+        # Margine destro sull'asse X per ospitare le targhette di prezzo stile TradingView
+        x_right_pad = x_last + pd.Timedelta(days=14)
+        x_loc_start = df.index[-75] if len(df) >= 75 else x_first
+
+        # Auto-zoom intelligente sull'asse Y basato sulle candele visibili + livelli vicini
+        y_min_candles = float(df["Low"].min())
+        y_max_candles = float(df["High"].max())
+        candidates_y = [y_min_candles, y_max_candles, item["poc_locale"]]
+        if abs(item["poc_maestro"] - item["close"]) / item["close"] < 0.35:
+            candidates_y.append(item["poc_maestro"])
+        if item["tp2_lvn"] and abs(item["tp2_lvn"] - item["close"]) / item["close"] < 0.35:
+            candidates_y.append(item["tp2_lvn"])
+
+        y_low = min(candidates_y) * 0.965
+        y_high = max(candidates_y) * 1.035
+
+        fig = go.Figure()
+
+        # 1. Sovrapposizione Volume Profile Maestro (sinistra) + Volume Profile Locale 75g (ultima gamba)
+        add_overlay_volume_profile(fig, vp_vis_maestro, x_first, x_last, max_width_ratio=0.25, opacity=0.42)
+        add_overlay_volume_profile(fig, vp_vis_locale, x_loc_start, x_last, max_width_ratio=0.20, opacity=0.58)
+
+        # 2. Candele giapponesi stile TradingView
         fig.add_trace(
             go.Candlestick(
                 x=df.index,
@@ -201,84 +291,125 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 high=df["High"],
                 low=df["Low"],
                 close=df["Close"],
-                name="Prezzo",
-            ),
-            row=1,
-            col=1,
+                increasing_line_color="#10b981",
+                increasing_fillcolor="#10b981",
+                decreasing_line_color="#ef4444",
+                decreasing_fillcolor="#ef4444",
+                name="Prezzo Daily",
+            )
         )
 
+        # 3. Anchored VWAP
         fig.add_trace(
             go.Scatter(
                 x=df.index,
                 y=avwap_series,
                 mode="lines",
-                line=dict(color="#f59e0b", width=2),
+                line=dict(color="#f59e0b", width=1.8),
                 name=f"AVWAP ({item['avwap_last']:.2f})",
-            ),
-            row=1,
-            col=1,
+            )
         )
 
-        fig.add_hline(
-            y=vp["poc"],
-            line_dash="solid",
-            line_color="#ef4444",
-            line_width=2,
-            annotation_text=f"POC Maestro: {vp['poc']:.2f}",
-            annotation_position="top left",
-            row=1,
-            col=1,
+        # 4. Linea POC Maestro + Etichetta sul bordo destro
+        poc_m = item["poc_maestro"]
+        fig.add_shape(
+            type="line",
+            x0=x_first,
+            x1=x_last,
+            y0=poc_m,
+            y1=poc_m,
+            line=dict(color="#ef4444", width=2, dash="solid"),
         )
-        fig.add_hline(
-            y=poc_locale,
-            line_dash="dash",
-            line_color="#3b82f6",
-            line_width=1.5,
-            annotation_text=f"POC Locale (75g): {poc_locale:.2f}",
-            annotation_position="bottom left",
-            row=1,
-            col=1,
-        )
-        if item["tp2_lvn"]:
-            fig.add_hline(
-                y=item["tp2_lvn"],
-                line_dash="dot",
-                line_color="#10b981",
-                line_width=1.5,
-                annotation_text=f"Target LVN (TP2): {item['tp2_lvn']:.2f}",
-                annotation_position="top right",
-                row=1,
-                col=1,
+        if y_low <= poc_m <= y_high:
+            fig.add_annotation(
+                x=x_last,
+                y=poc_m,
+                text=f" POC Maestro {poc_m:.2f} ",
+                showarrow=False,
+                xanchor="left",
+                font=dict(color="#ffffff", size=11, family="monospace"),
+                bgcolor="#ef4444",
+                borderpad=3,
             )
 
-        bar_colors = []
-        for i, vol in enumerate(vp["bin_volumes"]):
-            if i == vp["poc_idx"]:
-                bar_colors.append("#ef4444")
-            elif vol < vp["lvn_threshold"]:
-                bar_colors.append("rgba(16, 185, 129, 0.35)")
-            else:
-                bar_colors.append("rgba(100, 116, 139, 0.65)")
+        # 5. Linea POC Locale (75g) + Etichetta sul bordo destro
+        poc_l = item["poc_locale"]
+        fig.add_shape(
+            type="line",
+            x0=x_loc_start,
+            x1=x_last,
+            y0=poc_l,
+            y1=poc_l,
+            line=dict(color="#38bdf8", width=1.8, dash="dash"),
+        )
+        if y_low <= poc_l <= y_high:
+            fig.add_annotation(
+                x=x_last,
+                y=poc_l,
+                text=f" POC 75g {poc_l:.2f} ",
+                showarrow=False,
+                xanchor="left",
+                font=dict(color="#0f172a", size=11, family="monospace"),
+                bgcolor="#38bdf8",
+                borderpad=3,
+            )
 
-        fig.add_trace(
-            go.Bar(
-                x=vp["bin_volumes"],
-                y=vp["bin_centers"],
-                orientation="h",
-                marker_color=bar_colors,
-                name="Volumi 24 Bin",
-                showlegend=False,
-            ),
-            row=1,
-            col=2,
+        # 6. Fascia Target Inefficienza LVN (TP2) stile zona di liquidità del video
+        tp2 = item["tp2_lvn"]
+        if tp2 and y_low <= tp2 <= y_high:
+            band_h = (y_high - y_low) * 0.015
+            fig.add_shape(
+                type="rect",
+                x0=x_loc_start,
+                x1=x_last,
+                y0=tp2 - band_h,
+                y1=tp2 + band_h,
+                fillcolor="rgba(16, 185, 129, 0.16)",
+                line=dict(color="#10b981", width=1, dash="dot"),
+            )
+            fig.add_annotation(
+                x=x_last,
+                y=tp2,
+                text=f" LVN TP2 {tp2:.2f} ",
+                showarrow=False,
+                xanchor="left",
+                font=dict(color="#0f172a", size=11, family="monospace"),
+                bgcolor="#10b981",
+                borderpad=3,
+            )
+
+        # 7. Targhetta Prezzo Attuale sul margine destro
+        fig.add_annotation(
+            x=x_last,
+            y=item["close"],
+            text=f" {item['close']:.2f} ",
+            showarrow=False,
+            xanchor="left",
+            font=dict(color="#ffffff", size=11, family="monospace"),
+            bgcolor="#475569",
+            borderpad=3,
         )
 
         fig.update_layout(
-            height=520,
+            height=600,
             template="plotly_dark",
-            xaxis_rangeslider_visible=False,
-            margin=dict(l=40, r=20, t=50, b=30),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            paper_bgcolor="#131722",
+            plot_bgcolor="#131722",
+            xaxis=dict(
+                range=[x_first, x_right_pad],
+                rangeslider=dict(visible=False),
+                showgrid=True,
+                gridcolor="rgba(255,255,255,0.05)",
+            ),
+            yaxis=dict(
+                range=[y_low, y_high],
+                side="right",
+                showgrid=True,
+                gridcolor="rgba(255,255,255,0.06)",
+            ),
+            margin=dict(l=20, r=125, t=35, b=30),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+            hovermode="x unified",
         )
 
         chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn" if not html_blocks else False)
@@ -287,8 +418,14 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         <div class="card">
             <div class="card-header">
                 <div>
-                    <h2>{item['ticker']} — {item['nome']}</h2>
-                    <span class="meta">Profilo: {item['profilo']} | Drawdown Max: {item['drawdown_pct']:.1f}% | TP1: {item['tp1']:.2f} | TP2 (LVN): {item['tp2_lvn'] if item['tp2_lvn'] else 'N/D'}</span>
+                    <h2>{item['ticker']} — {item['nome']} <span class="price-pill">Prezzo: {item['close']:.2f}</span></h2>
+                    <div class="kpi-strip">
+                        <span>Profilo: <strong>{item['profilo']}</strong></span>
+                        <span>Drawdown Max: <strong>{item['drawdown_pct']:.1f}%</strong></span>
+                        <span style="color:#f87171;">POC Maestro: <strong>{item['poc_maestro']:.2f}</strong></span>
+                        <span style="color:#38bdf8;">POC Locale (75g): <strong>{item['poc_locale']:.2f}</strong></span>
+                        <span style="color:#34d399;">TP1: <strong>{item['tp1']:.2f}</strong> | TP2 (LVN): <strong>{item['tp2_lvn'] if item['tp2_lvn'] else 'N/D'}</strong></span>
+                    </div>
                 </div>
                 <div class="badge" style="background:{badge_color};">Score {item['score']}/6</div>
             </div>
@@ -303,25 +440,34 @@ def build_html_report(charts_data, timestamp_str, macro_label):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>POC Volumetric Scanner — Dashboard Grafica</title>
+    <title>POC Volumetric Scanner — Radiografia TradingView Style</title>
     <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }}
-        .header {{ max-width: 1200px; margin: 0 auto 24px auto; background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }}
-        .header h1 {{ margin: 0 0 8px 0; font-size: 1.5rem; }}
-        .header p {{ margin: 0; color: #94a3b8; font-size: 0.95rem; }}
-        .container {{ max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }}
-        .card {{ background: #1e293b; border-radius: 12px; padding: 18px; border: 1px solid #334155; }}
-        .card-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }}
-        .card-header h2 {{ margin: 0; font-size: 1.2rem; }}
-        .meta {{ font-size: 0.85rem; color: #94a3b8; }}
-        .badge {{ padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; color: #fff; }}
-        .rules {{ background: #0f172a; padding: 10px 14px; border-radius: 8px; font-family: monospace; font-size: 0.85rem; color: #cbd5e1; overflow-x: auto; }}
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #f8fafc; margin: 0; padding: 18px; }}
+        .header {{ max-width: 1320px; margin: 0 auto 20px auto; background: #131722; padding: 18px 22px; border-radius: 10px; border: 1px solid #2a2e39; }}
+        .header h1 {{ margin: 0 0 6px 0; font-size: 1.45rem; }}
+        .header p {{ margin: 0; color: #94a3b8; font-size: 0.92rem; }}
+        .legend-bar {{ display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 0.85rem; color: #cbd5e1; }}
+        .container {{ max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }}
+        .card {{ background: #131722; border-radius: 10px; padding: 16px; border: 1px solid #2a2e39; }}
+        .card-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }}
+        .card-header h2 {{ margin: 0 0 6px 0; font-size: 1.2rem; display: flex; align-items: center; gap: 10px; }}
+        .price-pill {{ background: #2a2e39; padding: 3px 10px; border-radius: 6px; font-size: 0.95rem; font-family: monospace; }}
+        .kpi-strip {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.86rem; color: #94a3b8; }}
+        .badge {{ padding: 7px 15px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; color: #fff; }}
+        .rules {{ background: #0b0e14; padding: 9px 12px; border-radius: 6px; font-family: monospace; font-size: 0.83rem; color: #cbd5e1; overflow-x: auto; margin: 8px 0 12px 0; border: 1px solid #1e222d; }}
     </style>
 </head>
 <body>
     <div class="header">
         <h1>POC Volumetric Scanner — Radiografia EOD</h1>
-        <p>Ultimo aggiornamento: <strong>{timestamp_str}</strong> | Regime Macro: <strong>{macro_label}</strong> | Barre verdi istogramma = Inefficienze LVN (&lt;15%)</p>
+        <p>Ultimo aggiornamento: <strong>{timestamp_str}</strong> | Regime Macro: <strong>{macro_label}</strong></p>
+        <div class="legend-bar">
+            <span>🟦🟩 Istogramma Azzurro/Fucsia = Volume Profile sovrapposto (Acquisti / Vendite)</span>
+            <span style="color:#ef4444;">━━ POC Maestro</span>
+            <span style="color:#38bdf8;">┅┅ POC Locale (75g)</span>
+            <span style="color:#f59e0b;">━━ AVWAP</span>
+            <span style="color:#10b981;">░ Fascia Inefficienza LVN (TP2)</span>
+        </div>
     </div>
     <div class="container">
         {''.join(html_blocks)}
@@ -517,6 +663,7 @@ def main():
             "profilo": profilo_nome,
             "df": df,
             "vp_maestro": vp_maestro,
+            "poc_maestro": poc_maestro,
             "poc_locale": poc_locale,
             "avwap": avwap_series,
             "avwap_last": avwap_last,
