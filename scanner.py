@@ -231,8 +231,9 @@ def compute_atr(df, period=14):
 
 def get_macro_regime():
     try:
-        vix_df = download_clean_history("^VIX", (datetime.date.today() - datetime.timedelta(days=15)).isoformat())
-        vix3m_df = download_clean_history("^VIX3M", (datetime.date.today() - datetime.timedelta(days=15)).isoformat())
+        start_15d = (datetime.date.today() - datetime.timedelta(days=15)).isoformat()
+        vix_df = download_clean_history("^VIX", start_15d)
+        vix3m_df = download_clean_history("^VIX3M", start_15d)
         if not vix_df.empty and not vix3m_df.empty:
             vix = float(vix_df["Close"].iloc[-1])
             vix3m = float(vix3m_df["Close"].iloc[-1])
@@ -597,7 +598,6 @@ def build_html_report(charts_data, timestamp_str, macro_label, vix_ratio):
             f'<span class="nav-score" style="background:{badge_color};">{item["score"]}/6</span></a>'
         )
 
-        # Semaforo visivo delle 6 regole
         rules_pills_html = "".join([
             f'<span class="rule-chip {"rule-ok" if r["ok"] else "rule-no"}">'
             f'{"✓" if r["ok"] else "✕"} {r["label"]}</span>'
@@ -843,6 +843,7 @@ def main():
 
     macro_label, vix_ratio = get_macro_regime()
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    start_365d = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
 
     watch_values = ws_watch.get_all_values()
     if len(watch_values) < 2:
@@ -937,4 +938,95 @@ def main():
         # Regola 5: Settore > SMA 200
         r5_ok = False
         if etf_settore:
-            df_sec = download_clean_history(etf_settore, (datetime.date.today() - datetime.timedelta(days=
+            df_sec = download_clean_history(etf_settore, start_365d)
+            if len(df_sec) >= 200:
+                sma200 = float(df_sec["Close"].rolling(200).mean().iloc[-1])
+                r5_ok = float(df_sec["Close"].iloc[-1]) > sma200
+
+        # Regola 6: Confluenza Anchored VWAP
+        tol_avwap = cfg["Tolleranza_AVWAP_ATR"] * atr14
+        r6_ok = close_today >= (avwap_last - tol_avwap)
+
+        score = sum([r1_ok, r2_ok, r3_ok, r4_ok, r5_ok, r6_ok])
+        if not anti_pesca_ok and score >= 5:
+            score = 4
+
+        tp1 = vp_anchored["vah"]
+        lvn_above = sorted([lvl for lvl in vp_anchored["lvn_levels"] if lvl > close_today * 1.01])
+        tp2_lvn = lvn_above[0] if lvn_above else None
+
+        rules_list = [
+            {"label": f"R1 Test+DD ({drawdown_pct:.0f}%)", "ok": r1_ok},
+            {"label": f"R2 Shift POC ({poc_anchored:.2f})", "ok": r2_ok},
+            {"label": "R3 Squeeze+Swing", "ok": r3_ok},
+            {"label": f"R4 Vol+CLV ({clv:.2f})", "ok": r4_ok},
+            {"label": "R5 Settore >200", "ok": r5_ok},
+            {"label": "R6 Sopra AVWAP", "ok": r6_ok},
+        ]
+
+        dettaglio = " | ".join([f"{r['label']}:{'OK' if r['ok'] else 'NO'}" for r in rules_list])
+
+        sheet_row_num = row_idx + 1
+        update_range = f"K{sheet_row_num}:Q{sheet_row_num}"
+        ws_watch.update(
+            values=[[
+                now_utc,
+                round(close_today, 2),
+                round(poc_anchored, 2),
+                round(avwap_last, 2),
+                f"{score}/6",
+                macro_label,
+                dettaglio,
+            ]],
+            range_name=update_range,
+            value_input_option="USER_ENTERED",
+        )
+
+        if score >= cfg["Score_Minimo_Alert"]:
+            dist_poc_pct = ((close_today - poc_anchored) / poc_anchored) * 100.0
+            tipo_segnale = "SETUP_SWING (1/3)" if vix_ratio <= 1.05 else "SETUP_CAUTO_VIX (1/3)"
+            alerts_to_append.append([
+                now_utc,
+                ticker,
+                tipo_segnale,
+                f"{score}/6",
+                round(close_today, 2),
+                round(poc_anchored, 2),
+                round(avwap_last, 2),
+                f"{dist_poc_pct:+.2f}%",
+                round(tp2_lvn, 2) if tp2_lvn else round(tp1, 2),
+                macro_label,
+                dettaglio,
+            ])
+
+        charts_data.append({
+            "ticker": ticker,
+            "nome": nome,
+            "profilo": profilo_nome,
+            "df": df,
+            "anchor_date": anchor_date,
+            "anchor_type": anchor_type,
+            "poc_maestro": poc_maestro,
+            "poc_locale": poc_anchored,
+            "avwap_last": avwap_last,
+            "close": close_today,
+            "drawdown_pct": drawdown_pct,
+            "stop_loss": fascia_min,
+            "squeeze_ok": squeeze_ok,
+            "tp1": tp1,
+            "tp2_lvn": tp2_lvn,
+            "score": score,
+            "rules_list": rules_list,
+            "dettaglio": dettaglio,
+        })
+
+    if alerts_to_append:
+        ws_storico.append_rows(alerts_to_append, value_input_option="USER_ENTERED")
+        print(f"Aggiunti {len(alerts_to_append)} alert in Storico_Alert.")
+
+    if charts_data:
+        build_html_report(charts_data, now_utc, macro_label, vix_ratio)
+
+
+if __name__ == "__main__":
+    main()
