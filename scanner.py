@@ -54,6 +54,30 @@ def download_clean_history(ticker, start_date):
     return df
 
 
+def find_dynamic_anchor(df):
+    """
+    Individua il punto di ancoraggio strutturale secondo il metodo live:
+    - Se il titolo è in drawdown <= -10% dai massimi: ancora al PICCO MASSIMO da cui è partita la discesa.
+    - Altrimenti (trend rialzista / vicino ai massimi): ancora al MINIMO PRINCIPALE della gamba rialzista.
+    Garantisce comunque almeno 25 sedute per una lettura volumetrica significativa.
+    """
+    if len(df) <= 30:
+        return df.index[0], "CICLO_COMPLETO"
+
+    close_last = float(df["Close"].iloc[-1])
+    search_df = df.iloc[:-15] if len(df) > 40 else df
+
+    max_idx = search_df["High"].idxmax()
+    max_price = float(search_df.loc[max_idx, "High"])
+    drawdown_from_max = ((close_last - max_price) / max_price) * 100.0 if max_price > 0 else 0.0
+
+    if drawdown_from_max <= -10.0:
+        return max_idx, "DISCESA_DA_MAX"
+
+    min_idx = search_df["Low"].idxmin()
+    return min_idx, "GAMBA_DA_MIN"
+
+
 def compute_volume_profile(df, num_bins=24):
     """Calcola POC, Value Area (70%), fasce LVN (<15%) e volumi rialzisti/ribassisti per bin."""
     if df.empty or len(df) < 5:
@@ -156,6 +180,35 @@ def compute_volume_profile(df, num_bins=24):
     }
 
 
+def compute_developing_poc(df_leg, num_bins=32):
+    """Calcola la traiettoria giorno per giorno del POC dall'ancoraggio fino a oggi (linea tratteggiata nel video)."""
+    if len(df_leg) < 5:
+        return pd.Series(dtype=float)
+
+    low_min = float(df_leg["Low"].min())
+    high_max = float(df_leg["High"].max())
+    if high_max <= low_min:
+        return pd.Series(float(df_leg["Close"].iloc[-1]), index=df_leg.index)
+
+    bin_edges = np.linspace(low_min, high_max, num_bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+    cum_vols = np.zeros(num_bins)
+    dev_poc = []
+
+    for l, h, c, v in zip(df_leg["Low"].values, df_leg["High"].values, df_leg["Close"].values, df_leg["Volume"].values):
+        w = v if v > 0 else 1.0
+        if h == l:
+            idx = np.clip(np.digitize(c, bin_edges) - 1, 0, num_bins - 1)
+            cum_vols[idx] += w
+        else:
+            overlapping = np.where((bin_edges[1:] >= l) & (bin_edges[:-1] <= h))[0]
+            if len(overlapping) > 0:
+                cum_vols[overlapping] += w / len(overlapping)
+        dev_poc.append(float(bin_centers[int(np.argmax(cum_vols))]))
+
+    return pd.Series(dev_poc, index=df_leg.index)
+
+
 def compute_avwap(df):
     typical_price = (df["High"] + df["Low"] + df["Close"]) / 3.0
     vol = df["Volume"]
@@ -195,14 +248,14 @@ def get_macro_regime():
     return "CAUTELA (VIX/VIX3M=N/D)", 1.00
 
 
-def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0.26, opacity=0.48):
-    """Disegna le barre orizzontali bicolore (Azzurro=Up, Fucsia=Down) direttamente sopra il grafico."""
+def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0.32):
+    """Disegna l'istogramma Fixed Range Volume Profile esattamente dalla data di ancoraggio verso destra."""
     if not vp_visual or vp_visual["bin_volumes"].max() <= 0:
         return
 
     max_vol = float(vp_visual["bin_volumes"].max())
     total_span = x_end - x_start
-    half_h = vp_visual["bin_height"] * 0.44
+    half_h = vp_visual["bin_height"] * 0.43
 
     for i in range(len(vp_visual["bin_centers"])):
         tot_v = vp_visual["bin_volumes"][i]
@@ -211,11 +264,14 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
         yc = vp_visual["bin_centers"][i]
         up_v = vp_visual["up_volumes"][i]
         dn_v = vp_visual["down_volumes"][i]
+        is_poc = (i == vp_visual["poc_idx"])
 
         up_span = total_span * max_width_ratio * (up_v / max_vol)
         dn_span = total_span * max_width_ratio * (dn_v / max_vol)
 
-        # Barra acquisti (azzurro/ciano) a partire da x_start
+        up_color = "rgba(56, 189, 248, 0.78)" if is_poc else "rgba(6, 182, 212, 0.40)"
+        dn_color = "rgba(244, 63, 94, 0.78)" if is_poc else "rgba(236, 72, 153, 0.40)"
+
         if up_v > 0:
             fig.add_shape(
                 type="rect",
@@ -225,12 +281,11 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
                 x1=x_start + up_span,
                 y0=yc - half_h,
                 y1=yc + half_h,
-                fillcolor=f"rgba(6, 182, 212, {opacity})",
+                fillcolor=up_color,
                 line=dict(width=0),
                 layer="below",
             )
 
-        # Barra vendite (fucsia/rosso) adiacente verso destra
         if dn_v > 0:
             fig.add_shape(
                 type="rect",
@@ -240,7 +295,7 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
                 x1=x_start + up_span + dn_span,
                 y0=yc - half_h,
                 y1=yc + half_h,
-                fillcolor=f"rgba(236, 72, 153, {opacity})",
+                fillcolor=dn_color,
                 line=dict(width=0),
                 layer="below",
             )
@@ -252,45 +307,51 @@ def build_html_report(charts_data, timestamp_str, macro_label):
 
     for item in charts_data:
         df_full = item["df"]
-        df = df_full.tail(180).copy()  # Finestra visiva ~9 mesi per candele grandi e nitide
-        avwap_series = item["avwap"].loc[df.index]
+        anchor_date = item["anchor_date"]
+        anchor_type = item["anchor_type"]
+        df_leg = df_full.loc[anchor_date:].copy()
 
-        # Calcolo profili visivi ad alta risoluzione (42 bin) sovrapposti sulle candele
-        vp_vis_maestro = compute_volume_profile(df_full, num_bins=42)
-        vp_vis_locale = compute_volume_profile(df_full.tail(75), num_bins=32)
+        # Mostra sul grafico l'intera gamba ancorata + un piccolo contesto pre-ancoraggio (max 25 barre)
+        anchor_pos = df_full.index.get_loc(anchor_date)
+        view_start_pos = max(0, anchor_pos - 20)
+        df_view = df_full.iloc[view_start_pos:].copy()
 
-        x_first = df.index[0]
-        x_last = df.index[-1]
-        # Margine destro sull'asse X per ospitare le targhette di prezzo stile TradingView
-        x_right_pad = x_last + pd.Timedelta(days=14)
-        x_loc_start = df.index[-75] if len(df) >= 75 else x_first
+        vp_vis_leg = compute_volume_profile(df_leg, num_bins=38)
+        dev_poc_series = compute_developing_poc(df_leg, num_bins=32)
+        avwap_leg = compute_avwap(df_leg)
 
-        # Auto-zoom intelligente sull'asse Y basato sulle candele visibili + livelli vicini
-        y_min_candles = float(df["Low"].min())
-        y_max_candles = float(df["High"].max())
-        candidates_y = [y_min_candles, y_max_candles, item["poc_locale"]]
-        if abs(item["poc_maestro"] - item["close"]) / item["close"] < 0.35:
-            candidates_y.append(item["poc_maestro"])
-        if item["tp2_lvn"] and abs(item["tp2_lvn"] - item["close"]) / item["close"] < 0.35:
-            candidates_y.append(item["tp2_lvn"])
+        x_first = df_view.index[0]
+        x_last = df_view.index[-1]
+        span_days = max(10, (x_last - x_first).days)
+        x_right_pad = x_last + pd.Timedelta(days=int(span_days * 0.11))
 
-        y_low = min(candidates_y) * 0.965
-        y_high = max(candidates_y) * 1.035
+        # Calibrazione asse Y pulita sulle candele della gamba visibile
+        y_low = float(df_view["Low"].min()) * 0.96
+        y_high = float(df_view["High"].max()) * 1.04
 
         fig = go.Figure()
 
-        # 1. Sovrapposizione Volume Profile Maestro (sinistra) + Volume Profile Locale 75g (ultima gamba)
-        add_overlay_volume_profile(fig, vp_vis_maestro, x_first, x_last, max_width_ratio=0.25, opacity=0.42)
-        add_overlay_volume_profile(fig, vp_vis_locale, x_loc_start, x_last, max_width_ratio=0.20, opacity=0.58)
+        # 1. Linea verticale sottile di ancoraggio (inizio Fixed Range Volume Profile)
+        fig.add_shape(
+            type="line",
+            x0=anchor_date,
+            x1=anchor_date,
+            y0=y_low,
+            y1=y_high,
+            line=dict(color="rgba(148, 163, 184, 0.35)", width=1, dash="dot"),
+        )
 
-        # 2. Candele giapponesi stile TradingView
+        # 2. Istogramma Fixed Range Volume Profile ancorato esattamente ad anchor_date
+        add_overlay_volume_profile(fig, vp_vis_leg, anchor_date, x_last, max_width_ratio=0.34)
+
+        # 3. Candele giapponesi stile TradingView
         fig.add_trace(
             go.Candlestick(
-                x=df.index,
-                open=df["Open"],
-                high=df["High"],
-                low=df["Low"],
-                close=df["Close"],
+                x=df_view.index,
+                open=df_view["Open"],
+                high=df_view["High"],
+                low=df_view["Low"],
+                close=df_view["Close"],
                 increasing_line_color="#10b981",
                 increasing_fillcolor="#10b981",
                 decreasing_line_color="#ef4444",
@@ -299,86 +360,96 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             )
         )
 
-        # 3. Anchored VWAP
+        # 4. Linea a gradini tratteggiata del Developing POC (come nel video di Rea)
+        if not dev_poc_series.empty:
+            fig.add_trace(
+                go.Scatter(
+                    x=dev_poc_series.index,
+                    y=dev_poc_series.values,
+                    mode="lines",
+                    line=dict(color="#eab308", width=1.8, dash="dot", shape="hv"),
+                    name="Developing POC (Spostamento Volumi)",
+                )
+            )
+
+        # 5. Anchored VWAP dalla data di ancoraggio
         fig.add_trace(
             go.Scatter(
-                x=df.index,
-                y=avwap_series,
+                x=avwap_leg.index,
+                y=avwap_leg.values,
                 mode="lines",
-                line=dict(color="#f59e0b", width=1.8),
-                name=f"AVWAP ({item['avwap_last']:.2f})",
+                line=dict(color="#f97316", width=1.5),
+                name=f"AVWAP ({float(avwap_leg.iloc[-1]):.2f})",
             )
         )
 
-        # 4. Linea POC Maestro + Etichetta sul bordo destro
-        poc_m = item["poc_maestro"]
+        # 6. Linea orizzontale POC Dinamico dell'intervallo ancorato
+        poc_leg = item["poc_locale"]
         fig.add_shape(
             type="line",
-            x0=x_first,
+            x0=anchor_date,
             x1=x_last,
-            y0=poc_m,
-            y1=poc_m,
-            line=dict(color="#ef4444", width=2, dash="solid"),
+            y0=poc_leg,
+            y1=poc_leg,
+            line=dict(color="#ef4444", width=2.2, dash="solid"),
         )
-        if y_low <= poc_m <= y_high:
-            fig.add_annotation(
-                x=x_last,
-                y=poc_m,
-                text=f" POC Maestro {poc_m:.2f} ",
-                showarrow=False,
-                xanchor="left",
-                font=dict(color="#ffffff", size=11, family="monospace"),
-                bgcolor="#ef4444",
-                borderpad=3,
-            )
+        fig.add_annotation(
+            x=x_last,
+            y=poc_leg,
+            text=f" POC {poc_leg:.2f} ",
+            showarrow=False,
+            xanchor="left",
+            font=dict(color="#ffffff", size=11, family="monospace"),
+            bgcolor="#ef4444",
+            borderpad=3,
+        )
 
-        # 5. Linea POC Locale (75g) + Etichetta sul bordo destro
-        poc_l = item["poc_locale"]
-        fig.add_shape(
-            type="line",
-            x0=x_loc_start,
-            x1=x_last,
-            y0=poc_l,
-            y1=poc_l,
-            line=dict(color="#38bdf8", width=1.8, dash="dash"),
-        )
-        if y_low <= poc_l <= y_high:
+        # 7. Target 1 (Cambio Momentum / VAH) e Target 2 (Chiusura Inefficienza LVN)
+        tp1 = item["tp1"]
+        if y_low <= tp1 <= y_high and abs(tp1 - poc_leg) / poc_leg > 0.015:
+            fig.add_shape(
+                type="line",
+                x0=anchor_date,
+                x1=x_last,
+                y0=tp1,
+                y1=tp1,
+                line=dict(color="#38bdf8", width=1.3, dash="dash"),
+            )
             fig.add_annotation(
                 x=x_last,
-                y=poc_l,
-                text=f" POC 75g {poc_l:.2f} ",
+                y=tp1,
+                text=f" TP1 {tp1:.2f} ",
                 showarrow=False,
                 xanchor="left",
-                font=dict(color="#0f172a", size=11, family="monospace"),
+                font=dict(color="#0f172a", size=10, family="monospace"),
                 bgcolor="#38bdf8",
-                borderpad=3,
+                borderpad=2,
             )
 
-        # 6. Fascia Target Inefficienza LVN (TP2) stile zona di liquidità del video
         tp2 = item["tp2_lvn"]
         if tp2 and y_low <= tp2 <= y_high:
-            band_h = (y_high - y_low) * 0.015
+            band_h = (y_high - y_low) * 0.012
             fig.add_shape(
                 type="rect",
-                x0=x_loc_start,
+                x0=anchor_date,
                 x1=x_last,
                 y0=tp2 - band_h,
                 y1=tp2 + band_h,
                 fillcolor="rgba(16, 185, 129, 0.16)",
-                line=dict(color="#10b981", width=1, dash="dot"),
+                line=dict(color="#10b981", width=1.2, dash="dot"),
             )
             fig.add_annotation(
                 x=x_last,
                 y=tp2,
-                text=f" LVN TP2 {tp2:.2f} ",
+                text=f" TP2 LVN {tp2:.2f} ",
                 showarrow=False,
                 xanchor="left",
-                font=dict(color="#0f172a", size=11, family="monospace"),
+                font=dict(color="#0f172a", size=10, family="monospace"),
                 bgcolor="#10b981",
-                borderpad=3,
+                borderpad=2,
             )
 
-        # 7. Targhetta Prezzo Attuale sul margine destro
+        # 8. Targhetta Prezzo Attuale sul bordo destro
         fig.add_annotation(
             x=x_last,
             y=item["close"],
@@ -391,7 +462,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         )
 
         fig.update_layout(
-            height=600,
+            height=580,
             template="plotly_dark",
             paper_bgcolor="#131722",
             plot_bgcolor="#131722",
@@ -407,24 +478,27 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 showgrid=True,
                 gridcolor="rgba(255,255,255,0.06)",
             ),
-            margin=dict(l=20, r=125, t=35, b=30),
+            margin=dict(l=18, r=115, t=32, b=28),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
             hovermode="x unified",
         )
 
         chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn" if not html_blocks else False)
         badge_color = "#10b981" if item["score"] >= 5 else ("#f59e0b" if item["score"] >= 3 else "#64748b")
+        anchor_str = anchor_date.strftime("%Y-%m-%d")
+        anchor_desc = "Picco Discesa" if anchor_type == "DISCESA_DA_MAX" else "Minimo Gamba"
+
         card = f"""
         <div class="card">
             <div class="card-header">
                 <div>
-                    <h2>{item['ticker']} — {item['nome']} <span class="price-pill">Prezzo: {item['close']:.2f}</span></h2>
+                    <h2>{item['ticker']} — {item['nome']} <span class="price-pill">{item['close']:.2f}</span></h2>
                     <div class="kpi-strip">
-                        <span>Profilo: <strong>{item['profilo']}</strong></span>
-                        <span>Drawdown Max: <strong>{item['drawdown_pct']:.1f}%</strong></span>
-                        <span style="color:#f87171;">POC Maestro: <strong>{item['poc_maestro']:.2f}</strong></span>
-                        <span style="color:#38bdf8;">POC Locale (75g): <strong>{item['poc_locale']:.2f}</strong></span>
-                        <span style="color:#34d399;">TP1: <strong>{item['tp1']:.2f}</strong> | TP2 (LVN): <strong>{item['tp2_lvn'] if item['tp2_lvn'] else 'N/D'}</strong></span>
+                        <span>Ancoraggio: <strong>{anchor_desc} ({anchor_str})</strong></span>
+                        <span>Drawdown: <strong>{item['drawdown_pct']:.1f}%</strong></span>
+                        <span style="color:#f87171;">POC Ancorato: <strong>{poc_leg:.2f}</strong></span>
+                        <span style="color:#94a3b8;">POC Maestro: <strong>{item['poc_maestro']:.2f}</strong></span>
+                        <span style="color:#34d399;">TP1: <strong>{tp1:.2f}</strong> | TP2 (LVN): <strong>{tp2 if tp2 else 'N/D'}</strong></span>
                     </div>
                 </div>
                 <div class="badge" style="background:{badge_color};">Score {item['score']}/6</div>
@@ -440,7 +514,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>POC Volumetric Scanner — Radiografia TradingView Style</title>
+    <title>POC Volumetric Scanner — Metodo Rea-Coletti</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #f8fafc; margin: 0; padding: 18px; }}
         .header {{ max-width: 1320px; margin: 0 auto 20px auto; background: #131722; padding: 18px 22px; border-radius: 10px; border: 1px solid #2a2e39; }}
@@ -459,14 +533,14 @@ def build_html_report(charts_data, timestamp_str, macro_label):
 </head>
 <body>
     <div class="header">
-        <h1>POC Volumetric Scanner — Radiografia EOD</h1>
+        <h1>POC Volumetric Scanner — Ancoraggio Dinamico & Developing POC</h1>
         <p>Ultimo aggiornamento: <strong>{timestamp_str}</strong> | Regime Macro: <strong>{macro_label}</strong></p>
         <div class="legend-bar">
-            <span>🟦🟩 Istogramma Azzurro/Fucsia = Volume Profile sovrapposto (Acquisti / Vendite)</span>
-            <span style="color:#ef4444;">━━ POC Maestro</span>
-            <span style="color:#38bdf8;">┅┅ POC Locale (75g)</span>
-            <span style="color:#f59e0b;">━━ AVWAP</span>
-            <span style="color:#10b981;">░ Fascia Inefficienza LVN (TP2)</span>
+            <span>🟦🟥 Fixed Range Volume Profile (dal picco discesa o minimo gamba)</span>
+            <span style="color:#eab308;">┅┅ Developing POC (Traiettoria spostamento volumi)</span>
+            <span style="color:#ef4444;">━━ POC Attuale</span>
+            <span style="color:#38bdf8;">┅┅ TP1 (Cambio Momentum)</span>
+            <span style="color:#10b981;">░ TP2 (Chiusura LVN)</span>
         </div>
     </div>
     <div class="container">
@@ -539,16 +613,19 @@ def main():
             print(f"Dati insufficienti per {ticker}")
             continue
 
-        vp_maestro = compute_volume_profile(df, num_bins=24)
-        df_locale = df.tail(75)
-        vp_locale = compute_volume_profile(df_locale, num_bins=24)
+        # Ancoraggio strutturale dinamico (Dal picco della discesa o dal minimo della gamba)
+        anchor_date, anchor_type = find_dynamic_anchor(df)
+        df_anchored = df.loc[anchor_date:].copy()
 
-        if not vp_maestro or not vp_locale:
+        vp_maestro = compute_volume_profile(df, num_bins=24)
+        vp_anchored = compute_volume_profile(df_anchored, num_bins=24)
+
+        if not vp_maestro or not vp_anchored:
             continue
 
         poc_maestro = vp_maestro["poc"]
-        poc_locale = vp_locale["poc"]
-        avwap_series = compute_avwap(df)
+        poc_anchored = vp_anchored["poc"]
+        avwap_series = compute_avwap(df_anchored)
         avwap_last = float(avwap_series.iloc[-1])
 
         atr14_series = compute_atr(df, cfg["Finestra_ATR"])
@@ -569,16 +646,17 @@ def main():
         clv = (close_today - low_today) / bar_range if bar_range > 0 else 0.5
         anti_pesca_ok = clv >= max(0.50, cfg["Soglia_CLV_Min"])
 
-        # Regola 1: Prezzo sopra POC di compratori, drawdown adeguato (almeno -10%) e test entro fascia ATR
-        fascia_max = poc_maestro + (cfg["Mult_Fascia_POC"] * atr14)
-        fascia_min = poc_maestro - (cfg["Mult_Stop_ATR"] * atr14)
+        # Regola 1: Prezzo sopra POC (maestro o ancorato) con drawdown adeguato (<= -10%) e test entro fascia ATR
+        ref_poc = poc_anchored if anchor_type == "DISCESA_DA_MAX" else poc_maestro
+        fascia_max = ref_poc + (cfg["Mult_Fascia_POC"] * atr14)
+        fascia_min = ref_poc - (cfg["Mult_Stop_ATR"] * atr14)
         in_fascia_test = (low_today <= fascia_max) and (close_today >= fascia_min)
         not_at_highs = drawdown_pct <= -10.0
-        r1_ok = (close_today > poc_maestro) and in_fascia_test and not_at_highs
+        r1_ok = (close_today > ref_poc) and in_fascia_test and not_at_highs
 
-        # Regola 2: Chiusura sopra POC + Shift volumetrico
-        shift_ok = (close_today > poc_locale) and (poc_locale <= poc_maestro * 1.02)
-        r2_ok = (close_today > poc_maestro) and shift_ok
+        # Regola 2: Shift Volumetrico (il POC dell'intervallo ancorato è sceso sotto il prezzo attuale)
+        shift_ok = (close_today > poc_anchored) and (poc_anchored <= poc_maestro * 1.05)
+        r2_ok = shift_ok
 
         # Regola 3: Compressione ATR (ATR5 < ATR14) + Giorni_No_Min + Breakout massimo breve
         n_no_min = cfg["Giorni_No_Min"]
@@ -611,13 +689,13 @@ def main():
         if not anti_pesca_ok and score >= 5:
             score = 4
 
-        tp1 = max(poc_locale, vp_maestro["vah"])
-        lvn_above = sorted([lvl for lvl in vp_maestro["lvn_levels"] if lvl > close_today * 1.01])
+        tp1 = vp_anchored["vah"]
+        lvn_above = sorted([lvl for lvl in vp_anchored["lvn_levels"] if lvl > close_today * 1.01])
         tp2_lvn = lvn_above[0] if lvn_above else None
 
         dettaglio = (
             f"R1(Test+DD {drawdown_pct:.0f}%):{'OK' if r1_ok else 'NO'} | "
-            f"R2(ShiftPOC {poc_locale:.2f}):{'OK' if r2_ok else 'NO'} | "
+            f"R2(ShiftPOC {poc_anchored:.2f}):{'OK' if r2_ok else 'NO'} | "
             f"R3(Squeeze+Swing):{'OK' if r3_ok else 'NO'} | "
             f"R4(Vol+CLV={clv:.2f}):{'OK' if r4_ok else 'NO'} | "
             f"R5(Settore):{'OK' if r5_ok else 'NO'} | "
@@ -630,7 +708,7 @@ def main():
             values=[[
                 now_utc,
                 round(close_today, 2),
-                round(poc_maestro, 2),
+                round(poc_anchored, 2),
                 round(avwap_last, 2),
                 f"{score}/6",
                 macro_label,
@@ -641,7 +719,7 @@ def main():
         )
 
         if score >= cfg["Score_Minimo_Alert"]:
-            dist_poc_pct = ((close_today - poc_maestro) / poc_maestro) * 100.0
+            dist_poc_pct = ((close_today - poc_anchored) / poc_anchored) * 100.0
             tipo_segnale = "SETUP_SWING (1/3)" if vix_ratio <= 1.05 else "SETUP_CAUTO_VIX (1/3)"
             alerts_to_append.append([
                 now_utc,
@@ -649,7 +727,7 @@ def main():
                 tipo_segnale,
                 f"{score}/6",
                 round(close_today, 2),
-                round(poc_maestro, 2),
+                round(poc_anchored, 2),
                 round(avwap_last, 2),
                 f"{dist_poc_pct:+.2f}%",
                 round(tp2_lvn, 2) if tp2_lvn else round(tp1, 2),
@@ -662,10 +740,10 @@ def main():
             "nome": nome,
             "profilo": profilo_nome,
             "df": df,
-            "vp_maestro": vp_maestro,
+            "anchor_date": anchor_date,
+            "anchor_type": anchor_type,
             "poc_maestro": poc_maestro,
-            "poc_locale": poc_locale,
-            "avwap": avwap_series,
+            "poc_locale": poc_anchored,
             "avwap_last": avwap_last,
             "close": close_today,
             "drawdown_pct": drawdown_pct,
