@@ -7,6 +7,7 @@ import yfinance as yf
 import gspread
 from google.oauth2.service_account import Credentials
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 SPREADSHEET_ID = "1Mc56hYRsXnFRIISyWmhR1BUhdNt4Shw6Vla6A8g0ct4"
 OUTPUT_HTML_PATH = "docs/index.html"
@@ -268,8 +269,8 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
         up_span = total_span * max_width_ratio * (up_v / max_vol)
         dn_span = total_span * max_width_ratio * (dn_v / max_vol)
 
-        up_color = "rgba(56, 189, 248, 0.78)" if is_poc else "rgba(6, 182, 212, 0.40)"
-        dn_color = "rgba(244, 63, 94, 0.78)" if is_poc else "rgba(236, 72, 153, 0.40)"
+        up_color = "rgba(56, 189, 248, 0.82)" if is_poc else "rgba(6, 182, 212, 0.36)"
+        dn_color = "rgba(244, 63, 94, 0.82)" if is_poc else "rgba(236, 72, 153, 0.36)"
 
         if up_v > 0:
             fig.add_shape(
@@ -283,6 +284,8 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
                 fillcolor=up_color,
                 line=dict(width=0),
                 layer="below",
+                row=1,
+                col=1,
             )
 
         if dn_v > 0:
@@ -297,19 +300,18 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
                 fillcolor=dn_color,
                 line=dict(width=0),
                 layer="below",
+                row=1,
+                col=1,
             )
 
 
 def add_non_overlapping_right_tags(fig, x_last, y_low, y_high, tags):
-    """
-    Posiziona le targhette sul bordo destro evitando sovrapposizioni verticali
-    quando due livelli sono molto vicini tra loro.
-    """
+    """Posiziona le targhette sul bordo destro evitando sovrapposizioni verticali."""
     visible_tags = [t for t in tags if y_low <= t["y"] <= y_high]
     visible_tags.sort(key=lambda item: item["y"])
 
     y_span = max(1e-6, y_high - y_low)
-    min_gap_ratio = 0.032
+    min_gap_ratio = 0.036
     y_shifts = [0] * len(visible_tags)
 
     for i in range(1, len(visible_tags)):
@@ -329,14 +331,24 @@ def add_non_overlapping_right_tags(fig, x_last, y_low, y_high, tags):
             font=dict(color=tag["fg"], size=tag.get("size", 10), family="monospace"),
             bgcolor=tag["bg"],
             borderpad=3,
+            row=1,
+            col=1,
         )
 
 
-def build_html_report(charts_data, timestamp_str, macro_label):
+def build_html_report(charts_data, timestamp_str, macro_label, vix_ratio):
     os.makedirs(os.path.dirname(OUTPUT_HTML_PATH), exist_ok=True)
     html_blocks = []
+    nav_pills = []
 
-    for item in charts_data:
+    above_poc_count = sum(1 for item in charts_data if item["close"] > item["poc_locale"])
+    squeeze_count = sum(1 for item in charts_data if item["squeeze_ok"])
+    best_item = max(charts_data, key=lambda x: x["score"]) if charts_data else None
+    best_str = f"{best_item['ticker']} ({best_item['score']}/6)" if best_item else "N/D"
+
+    macro_color = "#ef4444" if vix_ratio > 1.05 else ("#f59e0b" if vix_ratio >= 0.95 else "#10b981")
+
+    for idx, item in enumerate(charts_data):
         df_full = item["df"]
         anchor_date = item["anchor_date"]
         anchor_type = item["anchor_type"]
@@ -350,6 +362,12 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         dev_poc_series = compute_developing_poc(df_leg, num_bins=32)
         avwap_leg = compute_avwap(df_leg)
 
+        vol_ma20_series = df_view["Volume"].rolling(20, min_periods=1).mean()
+        vol_colors = [
+            "rgba(16, 185, 129, 0.72)" if c >= o else "rgba(239, 68, 68, 0.72)"
+            for o, c in zip(df_view["Open"], df_view["Close"])
+        ]
+
         x_first = df_view.index[0]
         x_last = df_view.index[-1]
         span_days = max(10, (x_last - x_first).days)
@@ -358,9 +376,35 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         y_low = float(df_view["Low"].min()) * 0.96
         y_high = float(df_view["High"].max()) * 1.04
 
-        fig = go.Figure()
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.03,
+            row_heights=[0.78, 0.22],
+        )
 
-        # 1. Linea verticale sottile di ancoraggio
+        # 1. Fascia Value Area 70% (VAH - VAL) stile TradingView Pro
+        if vp_vis_leg:
+            val_p = max(y_low, vp_vis_leg["val"])
+            vah_p = min(y_high, vp_vis_leg["vah"])
+            if vah_p > val_p:
+                fig.add_shape(
+                    type="rect",
+                    xref="x",
+                    yref="y",
+                    x0=anchor_date,
+                    x1=x_last,
+                    y0=val_p,
+                    y1=vah_p,
+                    fillcolor="rgba(56, 189, 248, 0.05)",
+                    line=dict(width=0),
+                    layer="below",
+                    row=1,
+                    col=1,
+                )
+
+        # 2. Linea verticale sottile di ancoraggio
         fig.add_shape(
             type="line",
             x0=anchor_date,
@@ -368,12 +412,14 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             y0=y_low,
             y1=y_high,
             line=dict(color="rgba(148, 163, 184, 0.35)", width=1, dash="dot"),
+            row=1,
+            col=1,
         )
 
-        # 2. Istogramma Fixed Range Volume Profile ancorato ad anchor_date
+        # 3. Istogramma Fixed Range Volume Profile ancorato ad anchor_date
         add_overlay_volume_profile(fig, vp_vis_leg, anchor_date, x_last, max_width_ratio=0.34)
 
-        # 3. Candele giapponesi stile TradingView
+        # 4. Candele giapponesi
         fig.add_trace(
             go.Candlestick(
                 x=df_view.index,
@@ -386,10 +432,12 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 decreasing_line_color="#ef4444",
                 decreasing_fillcolor="#ef4444",
                 name="Prezzo Daily",
-            )
+            ),
+            row=1,
+            col=1,
         )
 
-        # 4. Linea a gradini tratteggiata del Developing POC
+        # 5. Linea a gradini tratteggiata del Developing POC
         if not dev_poc_series.empty:
             fig.add_trace(
                 go.Scatter(
@@ -397,11 +445,13 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                     y=dev_poc_series.values,
                     mode="lines",
                     line=dict(color="#eab308", width=1.8, dash="dot", shape="hv"),
-                    name="Developing POC (Spostamento Volumi)",
-                )
+                    name="Developing POC",
+                ),
+                row=1,
+                col=1,
             )
 
-        # 5. Anchored VWAP dalla data di ancoraggio
+        # 6. Anchored VWAP dalla data di ancoraggio
         fig.add_trace(
             go.Scatter(
                 x=avwap_leg.index,
@@ -409,10 +459,36 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 mode="lines",
                 line=dict(color="#f97316", width=1.5),
                 name=f"AVWAP ({float(avwap_leg.iloc[-1]):.2f})",
-            )
+            ),
+            row=1,
+            col=1,
         )
 
-        # 6. Linea POC Dinamico + raccolta targhette bordo destro
+        # 7. Pannello Inferiore: Volumi Giornalieri + Media 20g
+        fig.add_trace(
+            go.Bar(
+                x=df_view.index,
+                y=df_view["Volume"],
+                marker_color=vol_colors,
+                name="Volumi Daily",
+                showlegend=False,
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=df_view.index,
+                y=vol_ma20_series,
+                mode="lines",
+                line=dict(color="#f59e0b", width=1.3),
+                name="Media Vol 20g",
+            ),
+            row=2,
+            col=1,
+        )
+
+        # 8. Linea POC Dinamico + raccolta targhette bordo destro
         poc_leg = item["poc_locale"]
         fig.add_shape(
             type="line",
@@ -421,6 +497,8 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             y0=poc_leg,
             y1=poc_leg,
             line=dict(color="#ef4444", width=2.2, dash="solid"),
+            row=1,
+            col=1,
         )
 
         right_tags = [
@@ -428,7 +506,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             {"y": item["close"], "text": f" {item['close']:.2f} ", "fg": "#ffffff", "bg": "#475569", "size": 11},
         ]
 
-        # 7. Target 1 (Cambio Momentum / VAH)
+        # 9. Target 1 (Cambio Momentum / VAH)
         tp1 = item["tp1"]
         if y_low <= tp1 <= y_high and abs(tp1 - poc_leg) / poc_leg > 0.015:
             fig.add_shape(
@@ -438,10 +516,12 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 y0=tp1,
                 y1=tp1,
                 line=dict(color="#38bdf8", width=1.3, dash="dash"),
+                row=1,
+                col=1,
             )
             right_tags.append({"y": tp1, "text": f" TP1 {tp1:.2f} ", "fg": "#0f172a", "bg": "#38bdf8", "size": 10})
 
-        # 8. Target 2 (Chiusura Inefficienza LVN)
+        # 10. Target 2 (Chiusura Inefficienza LVN)
         tp2 = item["tp2_lvn"]
         if tp2 and y_low <= tp2 <= y_high:
             band_h = (y_high - y_low) * 0.012
@@ -453,41 +533,82 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 y1=tp2 + band_h,
                 fillcolor="rgba(16, 185, 129, 0.16)",
                 line=dict(color="#10b981", width=1.2, dash="dot"),
+                row=1,
+                col=1,
             )
             right_tags.append({"y": tp2, "text": f" TP2 LVN {tp2:.2f} ", "fg": "#0f172a", "bg": "#10b981", "size": 10})
 
         add_non_overlapping_right_tags(fig, x_last, y_low, y_high, right_tags)
 
         fig.update_layout(
-            height=580,
+            height=640,
             template="plotly_dark",
             paper_bgcolor="#131722",
             plot_bgcolor="#131722",
-            xaxis=dict(
-                range=[x_first, x_right_pad],
-                rangeslider=dict(visible=False),
-                showgrid=True,
-                gridcolor="rgba(255,255,255,0.05)",
-            ),
-            yaxis=dict(
-                range=[y_low, y_high],
-                side="right",
-                showgrid=True,
-                gridcolor="rgba(255,255,255,0.06)",
-            ),
-            margin=dict(l=18, r=120, t=32, b=28),
-            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+            margin=dict(l=16, r=118, t=30, b=24),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=11)),
             hovermode="x unified",
         )
+        fig.update_xaxes(
+            range=[x_first, x_right_pad],
+            rangeslider=dict(visible=False),
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.05)",
+            showspikes=True,
+            spikemode="across",
+            spikesnap="cursor",
+            spikecolor="rgba(148, 163, 184, 0.4)",
+            spikethickness=1,
+        )
+        fig.update_yaxes(
+            range=[y_low, y_high],
+            side="right",
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.06)",
+            showspikes=True,
+            spikemode="across",
+            spikecolor="rgba(148, 163, 184, 0.4)",
+            spikethickness=1,
+            row=1,
+            col=1,
+        )
+        fig.update_yaxes(
+            side="right",
+            showgrid=False,
+            nticks=3,
+            row=2,
+            col=1,
+        )
 
-        chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn" if not html_blocks else False)
+        chart_html = fig.to_html(
+            full_html=False,
+            include_plotlyjs="cdn" if not html_blocks else False,
+            config={"displaylogo": False, "responsive": True},
+        )
+
         badge_color = "#10b981" if item["score"] >= 5 else ("#f59e0b" if item["score"] >= 3 else "#64748b")
         anchor_str = anchor_date.strftime("%Y-%m-%d")
         anchor_desc = "Picco Discesa" if anchor_type == "DISCESA_DA_MAX" else "Minimo Gamba"
         tp2_str = f"{tp2:.2f}" if tp2 is not None else "N/D"
+        safe_id = f"card-{idx}"
+
+        nav_pills.append(
+            f'<a href="#{safe_id}" class="nav-pill"><span>{item["ticker"]}</span>'
+            f'<span class="nav-score" style="background:{badge_color};">{item["score"]}/6</span></a>'
+        )
+
+        # Semaforo visivo delle 6 regole
+        rules_pills_html = "".join([
+            f'<span class="rule-chip {"rule-ok" if r["ok"] else "rule-no"}">'
+            f'{"✓" if r["ok"] else "✕"} {r["label"]}</span>'
+            for r in item["rules_list"]
+        ])
+
+        stop_loss_val = round(item["stop_loss"], 2)
+        tp2_num = round(tp2, 2) if tp2 is not None else round(tp1 * 1.05, 2)
 
         card = f"""
-        <div class="card">
+        <div class="card ticker-card" id="{safe_id}" data-score="{item['score']}">
             <div class="card-header">
                 <div>
                     <h2>{item['ticker']} — {item['nome']} <span class="price-pill">{item['close']:.2f}</span></h2>
@@ -501,7 +622,23 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 </div>
                 <div class="badge" style="background:{badge_color};">Score {item['score']}/6</div>
             </div>
-            <p class="rules">{item['dettaglio']}</p>
+
+            <div class="rules-grid">{rules_pills_html}</div>
+
+            <div class="risk-box" data-price="{item['close']:.4f}" data-stop="{stop_loss_val:.4f}" data-tp1="{tp1:.4f}" data-tp2="{tp2_num:.4f}">
+                <div class="risk-title">📐 Calcolatore Rapido 1° Ingresso (1/3 Posizione)</div>
+                <div class="risk-controls">
+                    <label>Capitale (€): <input type="number" class="cap-input" value="10000" step="500" min="500"></label>
+                    <label>Rischio Max (%): <input type="number" class="risk-input" value="1.0" step="0.25" min="0.25" max="5"></label>
+                    <div class="risk-out">
+                        <span>Stop Loss (POC - 1×ATR): <strong>{stop_loss_val:.2f}</strong></span>
+                        <span>Quote 1° Tranche: <strong class="out-shares">-</strong></span>
+                        <span>Controvalore: <strong class="out-val">-</strong></span>
+                        <span>R/R su TP1: <strong class="out-rr">-</strong></span>
+                    </div>
+                </div>
+            </div>
+
             {chart_html}
         </div>
         """
@@ -512,38 +649,165 @@ def build_html_report(charts_data, timestamp_str, macro_label):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>POC Volumetric Scanner — Metodo Rea-Coletti</title>
+    <title>POC Volumetric Scanner — Terminale Quantitativo EOD</title>
     <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #f8fafc; margin: 0; padding: 18px; }}
-        .header {{ max-width: 1320px; margin: 0 auto 20px auto; background: #131722; padding: 18px 22px; border-radius: 10px; border: 1px solid #2a2e39; }}
+        * {{ box-sizing: border-box; }}
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b0e14; color: #f8fafc; margin: 0; padding: 0 16px 32px 16px; }}
+        .topbar {{ position: sticky; top: 0; z-index: 100; background: rgba(11, 14, 20, 0.94); backdrop-filter: blur(8px); border-bottom: 1px solid #2a2e39; padding: 10px 16px; margin: 0 -16px 18px -16px; }}
+        .topbar-inner {{ max-width: 1440px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }}
+        .nav-group, .view-group {{ display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }}
+        .nav-pill {{ display: inline-flex; align-items: center; gap: 6px; background: #131722; border: 1px solid #2a2e39; color: #e2e8f0; text-decoration: none; padding: 5px 10px; border-radius: 6px; font-size: 0.84rem; font-weight: 600; transition: 0.15s; }}
+        .nav-pill:hover {{ border-color: #38bdf8; color: #fff; }}
+        .nav-score {{ padding: 1px 6px; border-radius: 4px; font-size: 0.75rem; color: #fff; }}
+        .btn-toggle {{ background: #1e222d; border: 1px solid #2a2e39; color: #cbd5e1; padding: 6px 12px; border-radius: 6px; font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: 0.15s; }}
+        .btn-toggle:hover, .btn-toggle.active {{ background: #2563eb; border-color: #3b82f6; color: #fff; }}
+
+        .header {{ max-width: 1440px; margin: 0 auto 18px auto; background: #131722; padding: 18px 22px; border-radius: 10px; border: 1px solid #2a2e39; }}
         .header h1 {{ margin: 0 0 6px 0; font-size: 1.45rem; }}
-        .header p {{ margin: 0; color: #94a3b8; font-size: 0.92rem; }}
-        .legend-bar {{ display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 0.85rem; color: #cbd5e1; }}
-        .container {{ max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }}
+        .header p {{ margin: 0; color: #94a3b8; font-size: 0.9rem; }}
+        .summary-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }}
+        .sum-box {{ background: #0b0e14; border: 1px solid #1e222d; border-radius: 8px; padding: 12px 14px; }}
+        .sum-label {{ font-size: 0.78rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }}
+        .sum-val {{ font-size: 1.15rem; font-weight: 700; margin-top: 4px; font-family: monospace; }}
+        .legend-bar {{ display: flex; flex-wrap: wrap; gap: 16px; margin-top: 14px; padding-top: 12px; border-top: 1px solid #1e222d; font-size: 0.83rem; color: #cbd5e1; }}
+
+        .container {{ max-width: 1440px; margin: 0 auto; display: grid; grid-template-columns: 1fr; gap: 22px; }}
+        .container.grid-2col {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+        @media (max-width: 1100px) {{ .container.grid-2col {{ grid-template-columns: 1fr; }} }}
+
         .card {{ background: #131722; border-radius: 10px; padding: 16px; border: 1px solid #2a2e39; }}
-        .card-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }}
-        .card-header h2 {{ margin: 0 0 6px 0; font-size: 1.2rem; display: flex; align-items: center; gap: 10px; }}
+        .card-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }}
+        .card-header h2 {{ margin: 0 0 6px 0; font-size: 1.18rem; display: flex; align-items: center; gap: 10px; }}
         .price-pill {{ background: #2a2e39; padding: 3px 10px; border-radius: 6px; font-size: 0.95rem; font-family: monospace; }}
-        .kpi-strip {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.86rem; color: #94a3b8; }}
-        .badge {{ padding: 7px 15px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; color: #fff; }}
-        .rules {{ background: #0b0e14; padding: 9px 12px; border-radius: 6px; font-family: monospace; font-size: 0.83rem; color: #cbd5e1; overflow-x: auto; margin: 8px 0 12px 0; border: 1px solid #1e222d; }}
+        .kpi-strip {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.85rem; color: #94a3b8; }}
+        .badge {{ padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 0.92rem; color: #fff; }}
+
+        .rules-grid {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+        .rule-chip {{ padding: 4px 9px; border-radius: 5px; font-size: 0.78rem; font-family: monospace; font-weight: 600; }}
+        .rule-ok {{ background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }}
+        .rule-no {{ background: #0b0e14; color: #64748b; border: 1px solid #1e222d; }}
+
+        .risk-box {{ background: #0b0e14; border: 1px solid #1e222d; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }}
+        .risk-title {{ font-size: 0.8rem; font-weight: 700; color: #38bdf8; margin-bottom: 6px; }}
+        .risk-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 0.82rem; color: #cbd5e1; }}
+        .risk-controls input {{ width: 76px; background: #131722; border: 1px solid #2a2e39; color: #fff; padding: 3px 6px; border-radius: 4px; font-family: monospace; }}
+        .risk-out {{ display: flex; flex-wrap: wrap; gap: 14px; font-family: monospace; }}
+        .risk-out strong {{ color: #f8fafc; }}
     </style>
 </head>
 <body>
-    <div class="header">
-        <h1>POC Volumetric Scanner — Ancoraggio Dinamico & Developing POC</h1>
-        <p>Ultimo aggiornamento: <strong>{timestamp_str}</strong> | Regime Macro: <strong>{macro_label}</strong></p>
-        <div class="legend-bar">
-            <span>🟦🟥 Fixed Range Volume Profile (dal picco discesa o minimo gamba)</span>
-            <span style="color:#eab308;">┅┅ Developing POC (Traiettoria spostamento volumi)</span>
-            <span style="color:#ef4444;">━━ POC Attuale</span>
-            <span style="color:#38bdf8;">┅┅ TP1 (Cambio Momentum)</span>
-            <span style="color:#10b981;">░ TP2 (Chiusura LVN)</span>
+    <div class="topbar">
+        <div class="topbar-inner">
+            <div class="nav-group">
+                <strong style="font-size:0.88rem; color:#94a3b8;">Watchlist:</strong>
+                {''.join(nav_pills)}
+            </div>
+            <div class="view-group">
+                <button class="btn-toggle" id="btn-filter-setup" onclick="toggleFilterSetup()">🎯 Solo Setup ≥ 4/6</button>
+                <button class="btn-toggle active" id="btn-1col" onclick="setGridCols(1)">1 Colonna</button>
+                <button class="btn-toggle" id="btn-2col" onclick="setGridCols(2)">Griglia 2×2</button>
+            </div>
         </div>
     </div>
-    <div class="container">
+
+    <div class="header">
+        <h1>POC Volumetric Scanner — Terminale Quantitativo EOD</h1>
+        <p>Ultimo aggiornamento: <strong>{timestamp_str}</strong></p>
+
+        <div class="summary-grid">
+            <div class="sum-box">
+                <div class="sum-label">Regime Macro (VIX/VIX3M)</div>
+                <div class="sum-val" style="color:{macro_color};">{macro_label}</div>
+            </div>
+            <div class="sum-box">
+                <div class="sum-label">Titoli Sopra POC Ancorato</div>
+                <div class="sum-val">{above_poc_count} / {len(charts_data)}</div>
+            </div>
+            <div class="sum-box">
+                <div class="sum-label">Compressione Volatilità (Squeeze)</div>
+                <div class="sum-val" style="color:#38bdf8;">{squeeze_count} / {len(charts_data)}</div>
+            </div>
+            <div class="sum-box">
+                <div class="sum-label">Miglior Setup Attuale</div>
+                <div class="sum-val" style="color:#10b981;">{best_str}</div>
+            </div>
+        </div>
+
+        <div class="legend-bar">
+            <span>🟦🟥 Fixed Range Volume Profile (ancorato)</span>
+            <span style="color:#eab308;">┅┅ Developing POC</span>
+            <span style="color:#ef4444;">━━ POC Attuale</span>
+            <span style="color:#38bdf8;">┅┅ TP1 (VAH / Momentum)</span>
+            <span style="color:#10b981;">░ TP2 (Inefficienza LVN)</span>
+            <span style="color:#f59e0b;">━━ Volumi Daily + Media 20g</span>
+        </div>
+    </div>
+
+    <div class="container" id="cards-container">
         {''.join(html_blocks)}
     </div>
+
+    <script>
+        let filterActive = false;
+
+        function toggleFilterSetup() {{
+            filterActive = !filterActive;
+            const btn = document.getElementById('btn-filter-setup');
+            btn.classList.toggle('active', filterActive);
+            document.querySelectorAll('.ticker-card').forEach(card => {{
+                const score = parseInt(card.getAttribute('data-score') || '0', 10);
+                card.style.display = (filterActive && score < 4) ? 'none' : 'block';
+            }});
+            resizeAllCharts();
+        }}
+
+        function setGridCols(cols) {{
+            const container = document.getElementById('cards-container');
+            document.getElementById('btn-1col').classList.toggle('active', cols === 1);
+            document.getElementById('btn-2col').classList.toggle('active', cols === 2);
+            if (cols === 2) {{
+                container.classList.add('grid-2col');
+            }} else {{
+                container.classList.remove('grid-2col');
+            }}
+            setTimeout(resizeAllCharts, 80);
+        }}
+
+        function resizeAllCharts() {{
+            if (window.Plotly) {{
+                document.querySelectorAll('.js-plotly-plot').forEach(plot => {{
+                    window.Plotly.Plots.resize(plot);
+                }});
+            }}
+        }}
+
+        function recalcRiskBox(box) {{
+            const price = parseFloat(box.getAttribute('data-price'));
+            const stop = parseFloat(box.getAttribute('data-stop'));
+            const tp1 = parseFloat(box.getAttribute('data-tp1'));
+            const cap = parseFloat(box.querySelector('.cap-input').value) || 0;
+            const riskPct = parseFloat(box.querySelector('.risk-input').value) || 1;
+
+            const maxLossEur = cap * (riskPct / 100.0);
+            const riskPerShare = Math.max(price * 0.01, price - stop);
+            const maxSharesByRisk = Math.floor(maxLossEur / riskPerShare);
+            const maxSharesByTranche = Math.floor((cap / 3.0) / price);
+            const shares = Math.max(0, Math.min(maxSharesByRisk, maxSharesByTranche));
+            const orderVal = shares * price;
+            const rr = riskPerShare > 0 ? ((tp1 - price) / riskPerShare) : 0;
+
+            box.querySelector('.out-shares').textContent = shares + ' quote';
+            box.querySelector('.out-val').textContent = orderVal.toFixed(0) + ' €';
+            box.querySelector('.out-rr').textContent = rr > 0 ? rr.toFixed(2) + 'x' : 'N/D';
+        }}
+
+        document.querySelectorAll('.risk-box').forEach(box => {{
+            recalcRiskBox(box);
+            box.querySelectorAll('input').forEach(inp => {{
+                inp.addEventListener('input', () => recalcRiskBox(box));
+            }});
+        }});
+    </script>
 </body>
 </html>"""
 
@@ -643,7 +907,7 @@ def main():
         clv = (close_today - low_today) / bar_range if bar_range > 0 else 0.5
         anti_pesca_ok = clv >= max(0.50, cfg["Soglia_CLV_Min"])
 
-        # Regola 1: Prezzo sopra POC (maestro o ancorato) con drawdown adeguato (<= -10%) e test entro fascia ATR
+        # Regola 1: Prezzo sopra POC con drawdown adeguato (<= -10%) e test entro fascia ATR
         ref_poc = poc_anchored if anchor_type == "DISCESA_DA_MAX" else poc_maestro
         fascia_max = ref_poc + (cfg["Mult_Fascia_POC"] * atr14)
         fascia_min = ref_poc - (cfg["Mult_Stop_ATR"] * atr14)
@@ -651,7 +915,7 @@ def main():
         not_at_highs = drawdown_pct <= -10.0
         r1_ok = (close_today > ref_poc) and in_fascia_test and not_at_highs
 
-        # Regola 2: Shift Volumetrico (il POC dell'intervallo ancorato è sceso sotto il prezzo attuale)
+        # Regola 2: Shift Volumetrico
         shift_ok = (close_today > poc_anchored) and (poc_anchored <= poc_maestro * 1.05)
         r2_ok = shift_ok
 
@@ -673,90 +937,4 @@ def main():
         # Regola 5: Settore > SMA 200
         r5_ok = False
         if etf_settore:
-            df_sec = download_clean_history(etf_settore, (datetime.date.today() - datetime.timedelta(days=365)).isoformat())
-            if len(df_sec) >= 200:
-                sma200 = float(df_sec["Close"].rolling(200).mean().iloc[-1])
-                r5_ok = float(df_sec["Close"].iloc[-1]) > sma200
-
-        # Regola 6: Confluenza Anchored VWAP (solo se il prezzo è sopra o in tenuta sopra AVWAP - tolleranza)
-        tol_avwap = cfg["Tolleranza_AVWAP_ATR"] * atr14
-        r6_ok = close_today >= (avwap_last - tol_avwap)
-
-        score = sum([r1_ok, r2_ok, r3_ok, r4_ok, r5_ok, r6_ok])
-        if not anti_pesca_ok and score >= 5:
-            score = 4
-
-        tp1 = vp_anchored["vah"]
-        lvn_above = sorted([lvl for lvl in vp_anchored["lvn_levels"] if lvl > close_today * 1.01])
-        tp2_lvn = lvn_above[0] if lvn_above else None
-
-        dettaglio = (
-            f"R1(Test+DD {drawdown_pct:.0f}%):{'OK' if r1_ok else 'NO'} | "
-            f"R2(ShiftPOC {poc_anchored:.2f}):{'OK' if r2_ok else 'NO'} | "
-            f"R3(Squeeze+Swing):{'OK' if r3_ok else 'NO'} | "
-            f"R4(Vol+CLV={clv:.2f}):{'OK' if r4_ok else 'NO'} | "
-            f"R5(Settore):{'OK' if r5_ok else 'NO'} | "
-            f"R6(AVWAP):{'OK' if r6_ok else 'NO'}"
-        )
-
-        sheet_row_num = row_idx + 1
-        update_range = f"K{sheet_row_num}:Q{sheet_row_num}"
-        ws_watch.update(
-            values=[[
-                now_utc,
-                round(close_today, 2),
-                round(poc_anchored, 2),
-                round(avwap_last, 2),
-                f"{score}/6",
-                macro_label,
-                dettaglio,
-            ]],
-            range_name=update_range,
-            value_input_option="USER_ENTERED",
-        )
-
-        if score >= cfg["Score_Minimo_Alert"]:
-            dist_poc_pct = ((close_today - poc_anchored) / poc_anchored) * 100.0
-            tipo_segnale = "SETUP_SWING (1/3)" if vix_ratio <= 1.05 else "SETUP_CAUTO_VIX (1/3)"
-            alerts_to_append.append([
-                now_utc,
-                ticker,
-                tipo_segnale,
-                f"{score}/6",
-                round(close_today, 2),
-                round(poc_anchored, 2),
-                round(avwap_last, 2),
-                f"{dist_poc_pct:+.2f}%",
-                round(tp2_lvn, 2) if tp2_lvn else round(tp1, 2),
-                macro_label,
-                dettaglio,
-            ])
-
-        charts_data.append({
-            "ticker": ticker,
-            "nome": nome,
-            "profilo": profilo_nome,
-            "df": df,
-            "anchor_date": anchor_date,
-            "anchor_type": anchor_type,
-            "poc_maestro": poc_maestro,
-            "poc_locale": poc_anchored,
-            "avwap_last": avwap_last,
-            "close": close_today,
-            "drawdown_pct": drawdown_pct,
-            "tp1": tp1,
-            "tp2_lvn": tp2_lvn,
-            "score": score,
-            "dettaglio": dettaglio,
-        })
-
-    if alerts_to_append:
-        ws_storico.append_rows(alerts_to_append, value_input_option="USER_ENTERED")
-        print(f"Aggiunti {len(alerts_to_append)} alert in Storico_Alert.")
-
-    if charts_data:
-        build_html_report(charts_data, now_utc, macro_label)
-
-
-if __name__ == "__main__":
-    main()
+            df_sec = download_clean_history(etf_settore, (datetime.date.today() - datetime.timedelta(days=
