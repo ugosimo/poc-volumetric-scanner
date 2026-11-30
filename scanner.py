@@ -59,7 +59,6 @@ def find_dynamic_anchor(df):
     Individua il punto di ancoraggio strutturale secondo il metodo live:
     - Se il titolo è in drawdown <= -10% dai massimi: ancora al PICCO MASSIMO da cui è partita la discesa.
     - Altrimenti (trend rialzista / vicino ai massimi): ancora al MINIMO PRINCIPALE della gamba rialzista.
-    Garantisce comunque almeno 25 sedute per una lettura volumetrica significativa.
     """
     if len(df) <= 30:
         return df.index[0], "CICLO_COMPLETO"
@@ -181,7 +180,7 @@ def compute_volume_profile(df, num_bins=24):
 
 
 def compute_developing_poc(df_leg, num_bins=32):
-    """Calcola la traiettoria giorno per giorno del POC dall'ancoraggio fino a oggi (linea tratteggiata nel video)."""
+    """Calcola la traiettoria giorno per giorno del POC dall'ancoraggio fino a oggi."""
     if len(df_leg) < 5:
         return pd.Series(dtype=float)
 
@@ -301,6 +300,38 @@ def add_overlay_volume_profile(fig, vp_visual, x_start, x_end, max_width_ratio=0
             )
 
 
+def add_non_overlapping_right_tags(fig, x_last, y_low, y_high, tags):
+    """
+    Posiziona le targhette sul bordo destro evitando sovrapposizioni verticali
+    quando due livelli sono molto vicini tra loro.
+    """
+    visible_tags = [t for t in tags if y_low <= t["y"] <= y_high]
+    visible_tags.sort(key=lambda item: item["y"])
+
+    y_span = max(1e-6, y_high - y_low)
+    min_gap_ratio = 0.032
+    y_shifts = [0] * len(visible_tags)
+
+    for i in range(1, len(visible_tags)):
+        gap_ratio = (visible_tags[i]["y"] - visible_tags[i - 1]["y"]) / y_span
+        if gap_ratio < min_gap_ratio:
+            y_shifts[i - 1] = -10
+            y_shifts[i] = 10
+
+    for tag, shift in zip(visible_tags, y_shifts):
+        fig.add_annotation(
+            x=x_last,
+            y=tag["y"],
+            yshift=shift,
+            text=tag["text"],
+            showarrow=False,
+            xanchor="left",
+            font=dict(color=tag["fg"], size=tag.get("size", 10), family="monospace"),
+            bgcolor=tag["bg"],
+            borderpad=3,
+        )
+
+
 def build_html_report(charts_data, timestamp_str, macro_label):
     os.makedirs(os.path.dirname(OUTPUT_HTML_PATH), exist_ok=True)
     html_blocks = []
@@ -311,7 +342,6 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         anchor_type = item["anchor_type"]
         df_leg = df_full.loc[anchor_date:].copy()
 
-        # Mostra sul grafico l'intera gamba ancorata + un piccolo contesto pre-ancoraggio (max 25 barre)
         anchor_pos = df_full.index.get_loc(anchor_date)
         view_start_pos = max(0, anchor_pos - 20)
         df_view = df_full.iloc[view_start_pos:].copy()
@@ -323,15 +353,14 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         x_first = df_view.index[0]
         x_last = df_view.index[-1]
         span_days = max(10, (x_last - x_first).days)
-        x_right_pad = x_last + pd.Timedelta(days=int(span_days * 0.11))
+        x_right_pad = x_last + pd.Timedelta(days=int(span_days * 0.12))
 
-        # Calibrazione asse Y pulita sulle candele della gamba visibile
         y_low = float(df_view["Low"].min()) * 0.96
         y_high = float(df_view["High"].max()) * 1.04
 
         fig = go.Figure()
 
-        # 1. Linea verticale sottile di ancoraggio (inizio Fixed Range Volume Profile)
+        # 1. Linea verticale sottile di ancoraggio
         fig.add_shape(
             type="line",
             x0=anchor_date,
@@ -341,7 +370,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             line=dict(color="rgba(148, 163, 184, 0.35)", width=1, dash="dot"),
         )
 
-        # 2. Istogramma Fixed Range Volume Profile ancorato esattamente ad anchor_date
+        # 2. Istogramma Fixed Range Volume Profile ancorato ad anchor_date
         add_overlay_volume_profile(fig, vp_vis_leg, anchor_date, x_last, max_width_ratio=0.34)
 
         # 3. Candele giapponesi stile TradingView
@@ -360,7 +389,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             )
         )
 
-        # 4. Linea a gradini tratteggiata del Developing POC (come nel video di Rea)
+        # 4. Linea a gradini tratteggiata del Developing POC
         if not dev_poc_series.empty:
             fig.add_trace(
                 go.Scatter(
@@ -383,7 +412,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             )
         )
 
-        # 6. Linea orizzontale POC Dinamico dell'intervallo ancorato
+        # 6. Linea POC Dinamico + raccolta targhette bordo destro
         poc_leg = item["poc_locale"]
         fig.add_shape(
             type="line",
@@ -393,18 +422,13 @@ def build_html_report(charts_data, timestamp_str, macro_label):
             y1=poc_leg,
             line=dict(color="#ef4444", width=2.2, dash="solid"),
         )
-        fig.add_annotation(
-            x=x_last,
-            y=poc_leg,
-            text=f" POC {poc_leg:.2f} ",
-            showarrow=False,
-            xanchor="left",
-            font=dict(color="#ffffff", size=11, family="monospace"),
-            bgcolor="#ef4444",
-            borderpad=3,
-        )
 
-        # 7. Target 1 (Cambio Momentum / VAH) e Target 2 (Chiusura Inefficienza LVN)
+        right_tags = [
+            {"y": poc_leg, "text": f" POC {poc_leg:.2f} ", "fg": "#ffffff", "bg": "#ef4444", "size": 11},
+            {"y": item["close"], "text": f" {item['close']:.2f} ", "fg": "#ffffff", "bg": "#475569", "size": 11},
+        ]
+
+        # 7. Target 1 (Cambio Momentum / VAH)
         tp1 = item["tp1"]
         if y_low <= tp1 <= y_high and abs(tp1 - poc_leg) / poc_leg > 0.015:
             fig.add_shape(
@@ -415,17 +439,9 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 y1=tp1,
                 line=dict(color="#38bdf8", width=1.3, dash="dash"),
             )
-            fig.add_annotation(
-                x=x_last,
-                y=tp1,
-                text=f" TP1 {tp1:.2f} ",
-                showarrow=False,
-                xanchor="left",
-                font=dict(color="#0f172a", size=10, family="monospace"),
-                bgcolor="#38bdf8",
-                borderpad=2,
-            )
+            right_tags.append({"y": tp1, "text": f" TP1 {tp1:.2f} ", "fg": "#0f172a", "bg": "#38bdf8", "size": 10})
 
+        # 8. Target 2 (Chiusura Inefficienza LVN)
         tp2 = item["tp2_lvn"]
         if tp2 and y_low <= tp2 <= y_high:
             band_h = (y_high - y_low) * 0.012
@@ -438,28 +454,9 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 fillcolor="rgba(16, 185, 129, 0.16)",
                 line=dict(color="#10b981", width=1.2, dash="dot"),
             )
-            fig.add_annotation(
-                x=x_last,
-                y=tp2,
-                text=f" TP2 LVN {tp2:.2f} ",
-                showarrow=False,
-                xanchor="left",
-                font=dict(color="#0f172a", size=10, family="monospace"),
-                bgcolor="#10b981",
-                borderpad=2,
-            )
+            right_tags.append({"y": tp2, "text": f" TP2 LVN {tp2:.2f} ", "fg": "#0f172a", "bg": "#10b981", "size": 10})
 
-        # 8. Targhetta Prezzo Attuale sul bordo destro
-        fig.add_annotation(
-            x=x_last,
-            y=item["close"],
-            text=f" {item['close']:.2f} ",
-            showarrow=False,
-            xanchor="left",
-            font=dict(color="#ffffff", size=11, family="monospace"),
-            bgcolor="#475569",
-            borderpad=3,
-        )
+        add_non_overlapping_right_tags(fig, x_last, y_low, y_high, right_tags)
 
         fig.update_layout(
             height=580,
@@ -478,7 +475,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                 showgrid=True,
                 gridcolor="rgba(255,255,255,0.06)",
             ),
-            margin=dict(l=18, r=115, t=32, b=28),
+            margin=dict(l=18, r=120, t=32, b=28),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
             hovermode="x unified",
         )
@@ -487,6 +484,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
         badge_color = "#10b981" if item["score"] >= 5 else ("#f59e0b" if item["score"] >= 3 else "#64748b")
         anchor_str = anchor_date.strftime("%Y-%m-%d")
         anchor_desc = "Picco Discesa" if anchor_type == "DISCESA_DA_MAX" else "Minimo Gamba"
+        tp2_str = f"{tp2:.2f}" if tp2 is not None else "N/D"
 
         card = f"""
         <div class="card">
@@ -498,7 +496,7 @@ def build_html_report(charts_data, timestamp_str, macro_label):
                         <span>Drawdown: <strong>{item['drawdown_pct']:.1f}%</strong></span>
                         <span style="color:#f87171;">POC Ancorato: <strong>{poc_leg:.2f}</strong></span>
                         <span style="color:#94a3b8;">POC Maestro: <strong>{item['poc_maestro']:.2f}</strong></span>
-                        <span style="color:#34d399;">TP1: <strong>{tp1:.2f}</strong> | TP2 (LVN): <strong>{tp2 if tp2 else 'N/D'}</strong></span>
+                        <span style="color:#34d399;">TP1: <strong>{tp1:.2f}</strong> | TP2 (LVN): <strong>{tp2_str}</strong></span>
                     </div>
                 </div>
                 <div class="badge" style="background:{badge_color};">Score {item['score']}/6</div>
@@ -613,7 +611,6 @@ def main():
             print(f"Dati insufficienti per {ticker}")
             continue
 
-        # Ancoraggio strutturale dinamico (Dal picco della discesa o dal minimo della gamba)
         anchor_date, anchor_type = find_dynamic_anchor(df)
         df_anchored = df.loc[anchor_date:].copy()
 
@@ -681,9 +678,9 @@ def main():
                 sma200 = float(df_sec["Close"].rolling(200).mean().iloc[-1])
                 r5_ok = float(df_sec["Close"].iloc[-1]) > sma200
 
-        # Regola 6: Confluenza Anchored VWAP
+        # Regola 6: Confluenza Anchored VWAP (solo se il prezzo è sopra o in tenuta sopra AVWAP - tolleranza)
         tol_avwap = cfg["Tolleranza_AVWAP_ATR"] * atr14
-        r6_ok = abs(close_today - avwap_last) <= tol_avwap or (close_today > avwap_last and low_today <= avwap_last + tol_avwap)
+        r6_ok = close_today >= (avwap_last - tol_avwap)
 
         score = sum([r1_ok, r2_ok, r3_ok, r4_ok, r5_ok, r6_ok])
         if not anti_pesca_ok and score >= 5:
